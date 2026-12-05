@@ -212,7 +212,10 @@ func TestAjiMapOrdering(t *testing.T) {
 	t.Log("order preserved correctly")
 }
 
-// TestAjiMapPartialError verifies BurstPartialError when some items fail.
+// TestAjiMapPartialError verifies BurstPartialError when some items fail:
+// exactly the odd inputs fail, with failOnOdd's error at their positions, and
+// the even inputs succeed. A run in which every item failed (for example
+// because no task could pull the image) must not pass.
 func TestAjiMapPartialError(t *testing.T) {
 	requireE2E(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
@@ -227,12 +230,19 @@ func TestAjiMapPartialError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected BurstPartialError, got nil")
 	}
-	var partial *aji.BurstPartialError
-	if !errors.As(err, &partial) {
-		t.Fatalf("expected BurstPartialError, got %T: %v", err, err)
+	odd := map[int]bool{}
+	for i, item := range items {
+		if item%2 != 0 {
+			odd[i] = true
+		}
 	}
-	t.Logf("got expected partial error: %d failed, %d succeeded",
-		partial.FailedCount, partial.SuccessCount)
+	checkPartial(t, err, items, odd, func(e string) bool {
+		return strings.Contains(e, "odd numbers not allowed")
+	})
+	var partial *aji.BurstPartialError
+	if errors.As(err, &partial) {
+		t.Logf("partial error: %d failed, %d succeeded", partial.FailedCount, partial.SuccessCount)
+	}
 }
 
 // checkPartial asserts that err is a BurstPartialError in which the items at

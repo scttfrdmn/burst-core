@@ -30,7 +30,7 @@ func newImageCmd() *cobra.Command {
 // ── image build ───────────────────────────────────────────────────────────────
 
 func newImageBuildCmd() *cobra.Command {
-	var lang, envHash, dockerfile, buildDir string
+	var lang, envHash, dockerfile, buildDir, arch string
 	var buildArgs []string
 
 	cmd := &cobra.Command{
@@ -43,10 +43,18 @@ capture by language library wrappers).
 
 Exactly one of --dockerfile or --build-dir must be provided:
   --dockerfile  path to a Dockerfile; its parent directory is the build context
-  --build-dir   path to a directory containing a Dockerfile and all build files`,
+  --build-dir   path to a directory containing a Dockerfile and all build files
+
+--arch sets the image platform, linux/amd64 (the default) or linux/arm64,
+whatever the host is. It must match the CPU architecture of the ECS tasks
+that run the image: X86_64 for amd64, ARM64 for arm64. Building for an
+architecture other than the host's (amd64 on Apple Silicon, for example)
+runs the Dockerfile's RUN steps under emulation. Docker Desktop and Podman
+machine include it; the build works but is slower. The image tag is the
+env hash alone, so give each architecture its own --env-hash.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runImageBuild(cmd.Context(), lang, envHash, dockerfile, buildDir, buildArgs)
+			return runImageBuild(cmd.Context(), lang, envHash, dockerfile, buildDir, arch, buildArgs)
 		},
 	}
 
@@ -54,6 +62,7 @@ Exactly one of --dockerfile or --build-dir must be provided:
 	cmd.Flags().StringVar(&envHash, "env-hash", "", "environment hash used as the ECR image tag [required]")
 	cmd.Flags().StringVar(&dockerfile, "dockerfile", "", "path to Dockerfile (parent dir is the build context)")
 	cmd.Flags().StringVar(&buildDir, "build-dir", "", "path to a directory containing Dockerfile and all build files")
+	cmd.Flags().StringVar(&arch, "arch", "amd64", "CPU architecture to build the image for: amd64 or arm64")
 	cmd.Flags().StringArrayVar(&buildArgs, "build-arg", nil, "Docker build argument in KEY=VALUE form (repeatable)")
 
 	_ = cmd.MarkFlagRequired("lang")
@@ -62,7 +71,19 @@ Exactly one of --dockerfile or --build-dir must be provided:
 	return cmd
 }
 
-func runImageBuild(ctx context.Context, lang, envHash, dockerfile, buildDir string, buildArgs []string) error {
+// validateImageArch checks the --arch value of image build.
+func validateImageArch(arch string) error {
+	switch arch {
+	case "amd64", "arm64":
+		return nil
+	}
+	return fmt.Errorf("invalid --arch %q: must be amd64 or arm64", arch)
+}
+
+func runImageBuild(ctx context.Context, lang, envHash, dockerfile, buildDir, arch string, buildArgs []string) error {
+	if err := validateImageArch(arch); err != nil {
+		return err
+	}
 	if dockerfile == "" && buildDir == "" {
 		return fmt.Errorf("one of --dockerfile or --build-dir is required")
 	}
@@ -91,6 +112,7 @@ func runImageBuild(ctx context.Context, lang, envHash, dockerfile, buildDir stri
 		EnvHash:    envHash,
 		ECRBaseURI: cfg.ECRBaseURI,
 		Region:     cfg.Region,
+		Arch:       arch,
 	}
 
 	// Build arg map

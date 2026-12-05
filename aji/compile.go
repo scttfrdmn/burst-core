@@ -10,7 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	internalaws "github.com/scttfrdmn/burst-core/internal/aws"
 )
 
 // EnvHash returns a SHA256 hash derived from the binary's path, modification time, and size.
@@ -87,24 +90,81 @@ func (img workerImage) uri(ecrBaseURI string) string {
 	return fmt.Sprintf("%s/%s:%s", ecrBaseURI, workerRepo, img.tag)
 }
 
-// imageChecker is the subset of *internalaws.ECRClient used to check that a
-// worker image exists. Tests substitute a fake.
-type imageChecker interface {
-	ImageExists(ctx context.Context, repoName, tag string) (bool, error)
+// platform returns the image's container platform, "linux/{arch}".
+func (img workerImage) platform() string {
+	return "linux/" + img.arch
 }
 
-// verifyWorkerImage returns BurstSetupError if img is not in ECR. before
-// completes the remediation "run aji.Setup() before ...".
+// imageChecker is the subset of *internalaws.ECRClient used to look up a
+// worker image. Tests substitute a fake.
+type imageChecker interface {
+	ImageManifest(ctx context.Context, repoName, tag string) (internalaws.ImageManifest, bool, error)
+}
+
+// imageState is what ECR holds under a worker image's tag.
+type imageState int
+
+const (
+	imageMissing       imageState = iota // nothing under the tag
+	imageWrongPlatform                   // an image index without the image's platform
+	imageReady                           // the platform is listed, or the manifest does not say
+)
+
+// lookupWorkerImage reports what ECR holds under img.tag. For
+// imageWrongPlatform it also returns the platforms the image index does list.
+//
+// The tag alone is not enough: earlier aji versions built images for the host
+// platform, so an image built on Apple Silicon can sit under the "-amd64" tag
+// as a linux/arm64-only index that X86_64 tasks cannot pull. A
+// single-platform manifest does not record its platform (that is in the
+// config blob, which is not worth fetching here), so it is trusted.
+func lookupWorkerImage(ctx context.Context, ecrc imageChecker, img workerImage) (imageState, []string, error) {
+	m, found, err := ecrc.ImageManifest(ctx, workerRepo, img.tag)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !found {
+		return imageMissing, nil, nil
+	}
+	platforms, err := m.Platforms()
+	if err != nil {
+		return 0, nil, fmt.Errorf("image %s:%s: %w", workerRepo, img.tag, err)
+	}
+	if platforms == nil || slices.Contains(platforms, img.platform()) {
+		return imageReady, nil, nil
+	}
+	return imageWrongPlatform, platforms, nil
+}
+
+// wrongPlatformCause describes an image whose index lacks img's platform.
+func wrongPlatformCause(img workerImage, platforms []string) string {
+	has := "none"
+	if len(platforms) > 0 {
+		has = strings.Join(platforms, ", ")
+	}
+	return fmt.Sprintf("image %s:%s has no %s manifest (platforms: %s)", workerRepo, img.tag, img.platform(), has)
+}
+
+// verifyWorkerImage returns BurstSetupError if img is not in ECR, or is there
+// but not built for its platform, so ECS could not pull it. before completes
+// the remediation "run aji.Setup() before ...".
 func verifyWorkerImage(ctx context.Context, ecrc imageChecker, img workerImage, before string) error {
-	exists, err := ecrc.ImageExists(ctx, workerRepo, img.tag)
+	state, platforms, err := lookupWorkerImage(ctx, ecrc, img)
 	if err != nil {
 		return fmt.Errorf("checking ECR image: %w", err)
 	}
-	if !exists {
+	switch state {
+	case imageMissing:
 		return &BurstSetupError{
 			Step:        "verify ECR image",
 			Cause:       fmt.Sprintf("no image with tag %s in %s", img.tag, workerRepo),
 			Remediation: "run aji.Setup() before " + before,
+		}
+	case imageWrongPlatform:
+		return &BurstSetupError{
+			Step:        "verify ECR image",
+			Cause:       wrongPlatformCause(img, platforms) + ", so ECS tasks cannot pull it",
+			Remediation: "run aji.Setup() again to rebuild it for " + img.platform(),
 		}
 	}
 	return nil
@@ -139,29 +199,42 @@ func BuildWorkerBinary(ctx context.Context, pkgDir, outPath, arch string) error 
 	return nil
 }
 
+// workerBinaryName is the worker binary's file name in the image build
+// context, for every architecture. The image runs it as /worker.
+const workerBinaryName = "worker"
+
 // WorkerDockerfile returns the Dockerfile for the worker image.
 // Uses distroless/static to provide CA certificates (required for TLS to AWS APIs)
 // while keeping the image small (~4MB) with no shell or package manager.
+// It only copies in the static binary, so building it for an architecture
+// other than the host's needs no emulation.
 func WorkerDockerfile() string {
 	return `FROM gcr.io/distroless/static:nonroot
-COPY worker-linux-amd64 /worker
+COPY ` + workerBinaryName + ` /worker
 ENTRYPOINT ["/worker", "--aji-worker"]
 `
 }
 
 // buildAndPushWorkerImage cross-compiles img's binary for linux/{img.arch},
-// packages it into a scratch Docker image, and pushes it to ECR as img.tag.
-// Returns the full ECR image URI. Skips the build if ECR already has the tag.
+// packages it into a distroless image built for that platform, and pushes it
+// to ECR as img.tag. Returns the full ECR image URI. Skips the build if ECR
+// already has the tag for the right platform; an image under the tag that
+// lacks the platform is rebuilt and the tag overwritten (burst-workers-*
+// repositories have mutable tags).
 func buildAndPushWorkerImage(ctx context.Context, ecrc workerRegistry, img workerImage, w io.Writer) (string, error) {
 	binaryPath, arch := img.binaryPath, img.arch
 	imageURI := img.uri(ecrc.BaseURI())
 
-	exists, err := ecrc.ImageExists(ctx, workerRepo, img.tag)
+	state, platforms, err := lookupWorkerImage(ctx, ecrc, img)
 	if err != nil {
 		return "", fmt.Errorf("checking ECR for existing image: %w", err)
 	}
-	if exists {
+	switch state {
+	case imageReady:
 		return imageURI, nil
+	case imageWrongPlatform:
+		fmt.Fprintf(w, "[aji] ECR %s; rebuilding it for %s and overwriting the tag\n",
+			wrongPlatformCause(img, platforms), img.platform())
 	}
 
 	if _, err := ecrc.CreateRepository(ctx, workerRepo); err != nil {
@@ -174,9 +247,9 @@ func buildAndPushWorkerImage(ctx context.Context, ecrc workerRegistry, img worke
 	}
 	defer os.RemoveAll(tmpDir)
 
-	// If binaryPath already points at a linux/amd64 binary (e.g. from go test -c
+	// If binaryPath already points at a linux/{arch} binary (e.g. from go test -c
 	// with GOOS=linux), copy it directly; otherwise cross-compile from source.
-	workerBin := filepath.Join(tmpDir, "worker-linux-amd64")
+	workerBin := filepath.Join(tmpDir, workerBinaryName)
 	if isPrebuiltForArch(binaryPath, arch) {
 		fmt.Fprintf(w, "[aji] Using pre-built linux/%s binary: %s\n", arch, binaryPath)
 		if err := copyFile(binaryPath, workerBin); err != nil {
@@ -199,8 +272,10 @@ func buildAndPushWorkerImage(ctx context.Context, ecrc workerRegistry, img worke
 		return "", fmt.Errorf("writing Dockerfile: %w", err)
 	}
 
-	// Build image
-	if err := runDockerCmd(ctx, []string{"build", "-t", imageURI, tmpDir}, nil, w, "[docker] "); err != nil {
+	// Build the image for the task's platform, not the host's: on Apple
+	// Silicon an image built without --platform is linux/arm64 only.
+	buildArgs := []string{"build", "--platform", img.platform(), "-t", imageURI, tmpDir}
+	if err := runDockerCmd(ctx, buildArgs, nil, w, "[docker] "); err != nil {
 		return "", fmt.Errorf("docker build: %w", err)
 	}
 

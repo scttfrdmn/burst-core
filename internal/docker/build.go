@@ -42,6 +42,19 @@ type BuildOptions struct {
 	ECRBaseURI     string // e.g. "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 	Region         string
 	BuildArgs      map[string]string // optional --build-arg values
+	// Arch is the CPU architecture to build for, "amd64" (the default when
+	// empty) or "arm64". It is passed as --platform linux/{Arch}, so the
+	// image runs on ECS tasks of that architecture whatever the host is.
+	Arch string
+}
+
+// Platform returns the platform the image is built for: "linux/{Arch}",
+// with Arch defaulting to amd64.
+func (o BuildOptions) Platform() string {
+	if o.Arch == "" {
+		return "linux/amd64"
+	}
+	return "linux/" + o.Arch
 }
 
 // ImageURI returns the full ECR image URI for these options.
@@ -98,8 +111,9 @@ func BuildAndPush(ctx context.Context, ecrc ECRClient, opts BuildOptions, w io.W
 	}
 	defer cleanup()
 
-	// Build image.
-	buildArgs := []string{"build", "-t", uri}
+	// Build the image for the task's platform. Without --platform, Docker and
+	// Podman build for the host's, e.g. linux/arm64 on Apple Silicon.
+	buildArgs := []string{"build", "--platform", opts.Platform(), "-t", uri}
 	if opts.DockerfilePath != "" {
 		buildArgs = append(buildArgs, "-f", opts.DockerfilePath)
 	}

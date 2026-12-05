@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	internalaws "github.com/scttfrdmn/burst-core/internal/aws"
 	internalconfig "github.com/scttfrdmn/burst-core/internal/config"
 	"github.com/scttfrdmn/burst-core/pkg/protocol"
 )
@@ -22,20 +23,20 @@ const fakeECRBaseURI = "123456789012.dkr.ecr.us-east-1.amazonaws.com"
 
 // awsCall is one request to fakeAWS.
 type awsCall struct {
-	op   string // e.g. "ecr:DescribeImages", "s3:PutObject", "ec2:DescribeVpcs"
+	op   string // e.g. "ecr:BatchGetImage", "s3:PutObject", "ec2:DescribeVpcs"
 	key  string // object key, for s3:PutObject
 	body []byte
 }
 
 // fakeAWS is a loopback stand-in for the AWS APIs Submit calls: ECR
-// DescribeImages, S3 PutObject, EC2 DescribeVpcs, DescribeSubnets and
+// BatchGetImage, S3 PutObject, EC2 DescribeVpcs, DescribeSubnets and
 // DescribeSecurityGroups, and ECS RegisterTaskDefinition and RunTask. It
 // records every request in order. Submit builds its AWS clients itself, so
 // the in-memory fakes used elsewhere cannot be injected; the SDK reaches this
 // server through AWS_ENDPOINT_URL instead.
 type fakeAWS struct {
-	t           *testing.T
-	imageExists bool // DescribeImages finds the image
+	t     *testing.T
+	image *internalaws.ImageManifest // what BatchGetImage returns; nil: not found
 
 	mu    sync.Mutex
 	calls []awsCall
@@ -63,14 +64,24 @@ func (f *fakeAWS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(target, "AmazonEC2ContainerRegistry_V20150921."):
 		op := "ecr:" + strings.TrimPrefix(target, "AmazonEC2ContainerRegistry_V20150921.")
 		f.record(awsCall{op: op, body: body})
-		if op != "ecr:DescribeImages" {
+		if op != "ecr:BatchGetImage" {
 			break
 		}
-		if f.imageExists {
-			writeAWSJSON(w, http.StatusOK, `{"imageDetails":[{"imageTags":["x"]}]}`)
-		} else {
-			writeAWSJSON(w, http.StatusBadRequest, `{"__type":"ImageNotFoundException","message":"image not found"}`)
+		if f.image == nil {
+			writeAWSJSON(w, http.StatusOK, `{"images":[],"failures":[{"failureCode":"ImageNotFound","failureReason":"Requested image not found"}]}`)
+			return
 		}
+		out, err := json.Marshal(map[string]any{
+			"images": []map[string]string{{
+				"imageManifest":          f.image.Body,
+				"imageManifestMediaType": f.image.MediaType,
+			}},
+			"failures": []any{},
+		})
+		if err != nil {
+			f.t.Errorf("fakeAWS: %v", err)
+		}
+		writeAWSJSON(w, http.StatusOK, string(out))
 		return
 	case strings.HasPrefix(target, "AmazonEC2ContainerServiceV20141113."):
 		op := "ecs:" + strings.TrimPrefix(target, "AmazonEC2ContainerServiceV20141113.")
@@ -162,8 +173,8 @@ func submitTestDouble(x int) (int, error) { return 2 * x, nil }
 
 func init() { Register("submitTestDouble", submitTestDouble) }
 
-// describeImagesTag returns the repository and tag of a DescribeImages request.
-func describeImagesTag(t *testing.T, c awsCall) (repo, tag string) {
+// imageLookupTag returns the repository and tag of a BatchGetImage request.
+func imageLookupTag(t *testing.T, c awsCall) (repo, tag string) {
 	t.Helper()
 	var in struct {
 		RepositoryName string `json:"repositoryName"`
@@ -172,36 +183,53 @@ func describeImagesTag(t *testing.T, c awsCall) (repo, tag string) {
 		} `json:"imageIds"`
 	}
 	if err := json.Unmarshal(c.body, &in); err != nil || len(in.ImageIDs) != 1 {
-		t.Fatalf("DescribeImages body %s: %v", c.body, err)
+		t.Fatalf("BatchGetImage body %s: %v", c.body, err)
 	}
 	return in.RepositoryName, in.ImageIDs[0].ImageTag
 }
 
-// TestSubmit_missingImageWritesNothing: Submit checks the arch-suffixed tag
-// that Setup pushes, and when the image is missing it returns BurstSetupError
-// without writing a manifest or uploading tasks.
-func TestSubmit_missingImageWritesNothing(t *testing.T) {
-	bin := writeBinary(t, "worker", "linux worker binary")
-	fake := &fakeAWS{t: t}
-	s := fakeAWSSession(t, fake, WithArch("arm64"), WithWorkerBinaryPath(bin))
-
-	_, err := Submit(context.Background(), s, []int{1, 2, 3, 4}, submitTestDouble)
-	var se *BurstSetupError
-	if !errors.As(err, &se) {
-		t.Fatalf("expected BurstSetupError, got %T: %v", err, err)
+// TestSubmit_unusableImageWritesNothing: Submit checks the arch-suffixed tag
+// that Setup pushes, and when the image is missing, or is there but not
+// built for the task's platform, it returns BurstSetupError without writing a
+// manifest or uploading tasks.
+func TestSubmit_unusableImageWritesNothing(t *testing.T) {
+	tests := []struct {
+		name            string
+		image           *internalaws.ImageManifest
+		wantRemediation string
+	}{
+		{"missing", nil, "run aji.Setup() before submitting work"},
+		// An arm64 tag holding an amd64-only index: ECS could not pull it.
+		{"wrong platform", ptr(ociIndex("linux/amd64")), "run aji.Setup() again to rebuild it for linux/arm64"},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := writeBinary(t, "worker", "linux worker binary")
+			fake := &fakeAWS{t: t, image: tt.image}
+			s := fakeAWSSession(t, fake, WithArch("arm64"), WithWorkerBinaryPath(bin))
 
-	calls := fake.recorded()
-	if len(calls) != 1 || calls[0].op != "ecr:DescribeImages" {
-		var ops []string
-		for _, c := range calls {
-			ops = append(ops, c.op+" "+c.key)
-		}
-		t.Fatalf("AWS calls = %q, want only ecr:DescribeImages", ops)
-	}
-	repo, tag := describeImagesTag(t, calls[0])
-	if want := mustEnvHash(t, bin) + "-arm64"; repo != workerRepo || tag != want {
-		t.Errorf("Submit looked up %s:%s, want %s:%s", repo, tag, workerRepo, want)
+			_, err := Submit(context.Background(), s, []int{1, 2, 3, 4}, submitTestDouble)
+			var se *BurstSetupError
+			if !errors.As(err, &se) {
+				t.Fatalf("expected BurstSetupError, got %T: %v", err, err)
+			}
+			if se.Remediation != tt.wantRemediation {
+				t.Errorf("Remediation = %q, want %q", se.Remediation, tt.wantRemediation)
+			}
+
+			calls := fake.recorded()
+			if len(calls) != 1 || calls[0].op != "ecr:BatchGetImage" {
+				var ops []string
+				for _, c := range calls {
+					ops = append(ops, c.op+" "+c.key)
+				}
+				t.Fatalf("AWS calls = %q, want only ecr:BatchGetImage", ops)
+			}
+			repo, tag := imageLookupTag(t, calls[0])
+			if want := mustEnvHash(t, bin) + "-arm64"; repo != workerRepo || tag != want {
+				t.Errorf("Submit looked up %s:%s, want %s:%s", repo, tag, workerRepo, want)
+			}
+		})
 	}
 }
 
@@ -211,7 +239,7 @@ func TestSubmit_missingImageWritesNothing(t *testing.T) {
 func TestSubmit_launchesSetupImage(t *testing.T) {
 	bin := writeBinary(t, "worker", "linux worker binary")
 	wantTag := mustEnvHash(t, bin) + "-arm64"
-	fake := &fakeAWS{t: t, imageExists: true}
+	fake := &fakeAWS{t: t, image: ptr(ociIndex("linux/arm64"))}
 	s := fakeAWSSession(t, fake, WithWorkers(2), WithArch("arm64"), WithWorkerBinaryPath(bin))
 
 	id, err := Submit(context.Background(), s, []int{1, 2, 3, 4}, submitTestDouble)
@@ -224,10 +252,10 @@ func TestSubmit_launchesSetupImage(t *testing.T) {
 	for _, c := range calls {
 		ops = append(ops, c.op)
 	}
-	if len(calls) == 0 || calls[0].op != "ecr:DescribeImages" {
+	if len(calls) == 0 || calls[0].op != "ecr:BatchGetImage" {
 		t.Fatalf("first AWS call is not the image check: %q", ops)
 	}
-	if repo, tag := describeImagesTag(t, calls[0]); repo != workerRepo || tag != wantTag {
+	if repo, tag := imageLookupTag(t, calls[0]); repo != workerRepo || tag != wantTag {
 		t.Errorf("Submit looked up %s:%s, want %s:%s", repo, tag, workerRepo, wantTag)
 	}
 

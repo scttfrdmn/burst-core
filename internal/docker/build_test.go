@@ -184,3 +184,80 @@ func TestBuildAndPush_buildsLogsInAndPushes(t *testing.T) {
 		t.Errorf("docker subcommands = %q, want %q", log, want)
 	}
 }
+
+func TestBuildOptions_Platform(t *testing.T) {
+	for arch, want := range map[string]string{"": "linux/amd64", "amd64": "linux/amd64", "arm64": "linux/arm64"} {
+		if got := (BuildOptions{Arch: arch}).Platform(); got != want {
+			t.Errorf("Platform() with Arch %q = %q, want %q", arch, got, want)
+		}
+	}
+}
+
+// TestBuildAndPush_platform checks the full build command line: the image is
+// built for linux/{Arch} (amd64 by default) with docker or, when docker is
+// unreachable, podman.
+func TestBuildAndPush_platform(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses shell-script fakes")
+	}
+	tests := []struct {
+		name           string
+		cli            string // "docker", or "podman" with docker unreachable
+		arch           string
+		dockerfilePath string
+		wantPlatform   string
+	}{
+		{"docker, default arch", "docker", "", "", "linux/amd64"},
+		{"docker, amd64", "docker", "amd64", "", "linux/amd64"},
+		{"docker, arm64", "docker", "arm64", "", "linux/arm64"},
+		{"docker, arm64, named Dockerfile", "docker", "arm64", "worker.Dockerfile", "linux/arm64"},
+		{"podman, default arch", "podman", "", "", "linux/amd64"},
+		{"podman, arm64", "podman", "arm64", "", "linux/arm64"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, tt.cli+".log")
+			// Answer the docker info probe; log every other command line.
+			script := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = info ] && exit 0\necho \"$*\" >> %q\nexit 0\n", logPath)
+			if err := os.WriteFile(filepath.Join(dir, tt.cli), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tt.cli == "podman" {
+				fakeExe(t, dir, "docker", 1)
+			}
+			t.Setenv("PATH", dir)
+
+			buildCtx := t.TempDir()
+			opts := BuildOptions{
+				BuildContext: buildCtx,
+				Lang:         "python",
+				EnvHash:      "abc123",
+				ECRBaseURI:   "123.dkr.ecr.us-east-1.amazonaws.com",
+				Arch:         tt.arch,
+			}
+			wantBuild := "build --platform " + tt.wantPlatform + " -t " + opts.ImageURI() + " " + buildCtx
+			if tt.dockerfilePath != "" {
+				opts.DockerfilePath = filepath.Join(buildCtx, tt.dockerfilePath)
+				wantBuild = "build --platform " + tt.wantPlatform + " -t " + opts.ImageURI() + " -f " + opts.DockerfilePath + " " + buildCtx
+			}
+			ecrc := &mockECR{
+				imageExistsFn: func(_ context.Context, _, _ string) (bool, error) { return false, nil },
+			}
+			if _, err := BuildAndPush(context.Background(), ecrc, opts, &bytes.Buffer{}); err != nil {
+				t.Fatalf("BuildAndPush: %v", err)
+			}
+
+			log, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := wantBuild + "\n" +
+				"login --username AWS --password-stdin " + opts.ECRBaseURI + "\n" +
+				"push " + opts.ImageURI() + "\n"
+			if string(log) != want {
+				t.Errorf("%s commands =\n%s\nwant\n%s", tt.cli, log, want)
+			}
+		})
+	}
+}

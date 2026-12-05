@@ -3,6 +3,7 @@ package aws
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -31,6 +32,7 @@ type ecrAPI interface {
 	DescribeImages(ctx context.Context, in *ecr.DescribeImagesInput, opts ...func(*ecr.Options)) (*ecr.DescribeImagesOutput, error)
 	GetAuthorizationToken(ctx context.Context, in *ecr.GetAuthorizationTokenInput, opts ...func(*ecr.Options)) (*ecr.GetAuthorizationTokenOutput, error)
 	BatchDeleteImage(ctx context.Context, in *ecr.BatchDeleteImageInput, opts ...func(*ecr.Options)) (*ecr.BatchDeleteImageOutput, error)
+	BatchGetImage(ctx context.Context, in *ecr.BatchGetImageInput, opts ...func(*ecr.Options)) (*ecr.BatchGetImageOutput, error)
 }
 
 // ECRClient wraps ECR operations used by burst-core.
@@ -118,6 +120,106 @@ func (c *ECRClient) ImageExists(ctx context.Context, repoName, tag string) (bool
 	}
 
 	return false, err
+}
+
+// Image manifest media types. ImageManifest accepts all four from ECR.
+const (
+	MediaTypeOCIIndex           = "application/vnd.oci.image.index.v1+json"
+	MediaTypeDockerManifestList = "application/vnd.docker.distribution.manifest.list.v2+json"
+	MediaTypeOCIManifest        = "application/vnd.oci.image.manifest.v1+json"
+	MediaTypeDockerManifest     = "application/vnd.docker.distribution.manifest.v2+json"
+)
+
+// ImageManifest is an image's manifest as ECR stores it.
+type ImageManifest struct {
+	MediaType string // e.g. MediaTypeOCIIndex
+	Body      string // the manifest JSON
+}
+
+// ImageManifest returns the manifest of the image tagged tag in repoName. For
+// a multi-platform image that is the image index or manifest list itself, not
+// the manifest of one platform. found is false if the repository or the tag
+// does not exist.
+func (c *ECRClient) ImageManifest(ctx context.Context, repoName, tag string) (m ImageManifest, found bool, err error) {
+	out, err := c.client.BatchGetImage(ctx, &ecr.BatchGetImageInput{
+		RepositoryName: aws.String(repoName),
+		ImageIds: []types.ImageIdentifier{
+			{ImageTag: aws.String(tag)},
+		},
+		AcceptedMediaTypes: []string{
+			MediaTypeOCIIndex,
+			MediaTypeDockerManifestList,
+			MediaTypeOCIManifest,
+			MediaTypeDockerManifest,
+		},
+	})
+	if err != nil {
+		var repoNotFound *types.RepositoryNotFoundException
+		if errors.As(err, &repoNotFound) {
+			return ImageManifest{}, false, nil
+		}
+		return ImageManifest{}, false, fmt.Errorf("getting manifest of %s:%s: %w", repoName, tag, err)
+	}
+	if len(out.Images) > 0 {
+		img := out.Images[0]
+		return ImageManifest{
+			MediaType: aws.ToString(img.ImageManifestMediaType),
+			Body:      aws.ToString(img.ImageManifest),
+		}, true, nil
+	}
+	for _, f := range out.Failures {
+		if f.FailureCode != types.ImageFailureCodeImageNotFound {
+			return ImageManifest{}, false, fmt.Errorf("getting manifest of %s:%s: %s: %s",
+				repoName, tag, f.FailureCode, aws.ToString(f.FailureReason))
+		}
+	}
+	return ImageManifest{}, false, nil
+}
+
+// Platforms returns the platforms, as "os/arch", that an image index or
+// manifest list provides, in manifest order. Entries without a platform and
+// the attestation manifests BuildKit adds (platform "unknown/unknown") are
+// left out, so an index that holds only an attestation returns an empty,
+// non-nil slice. Variants are dropped: linux/arm64/v8 is "linux/arm64".
+//
+// For a single-platform manifest, or a media type it does not know,
+// Platforms returns nil: the platform is unknown. A single manifest does not
+// record its platform. The platform is in the image config blob, and
+// fetching the blob is not worth a second request to check it, so callers
+// trust such an image.
+func (m ImageManifest) Platforms() ([]string, error) {
+	var doc struct {
+		MediaType string `json:"mediaType"`
+		Manifests []struct {
+			Platform *struct {
+				OS           string `json:"os"`
+				Architecture string `json:"architecture"`
+			} `json:"platform"`
+		} `json:"manifests"`
+	}
+	if err := json.Unmarshal([]byte(m.Body), &doc); err != nil {
+		return nil, fmt.Errorf("parsing image manifest: %w", err)
+	}
+	mediaType := m.MediaType
+	if mediaType == "" {
+		mediaType = doc.MediaType // optional in OCI indexes and manifests
+	}
+	switch {
+	case mediaType == MediaTypeOCIIndex, mediaType == MediaTypeDockerManifestList:
+	case mediaType == "" && doc.Manifests != nil:
+		// An OCI index that gives no media type anywhere.
+	default:
+		return nil, nil
+	}
+	platforms := []string{}
+	for _, d := range doc.Manifests {
+		p := d.Platform
+		if p == nil || p.OS == "" || p.Architecture == "" || (p.OS == "unknown" && p.Architecture == "unknown") {
+			continue
+		}
+		platforms = append(platforms, p.OS+"/"+p.Architecture)
+	}
+	return platforms, nil
 }
 
 // DeleteRepository force-deletes an ECR repository including all images.

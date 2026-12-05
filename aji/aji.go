@@ -569,9 +569,12 @@ func WithSetupArch(arch string) SetupOption {
 	return func(o *setupOptions) { o.Arch = arch }
 }
 
-// Setup cross-compiles the current binary for linux/amd64, packages it into a
-// minimal scratch Docker image, and pushes it to ECR. Idempotent — skips the build
-// if ECR already has an image tagged with the current binary's env hash.
+// Setup cross-compiles the current binary for linux/amd64 (or the
+// WithSetupArch architecture), packages it into a minimal distroless image
+// built for that platform, and pushes it to ECR as {envHash}-{arch}.
+// Idempotent: it skips the build if ECR already has that tag for that
+// platform. An image under the tag that was built for another platform, as
+// earlier versions did on Apple Silicon, is rebuilt and the tag overwritten.
 //
 // Must be called once before using Map() in production. Safe to call multiple times.
 func Setup(ctx context.Context, opts ...SetupOption) error {
